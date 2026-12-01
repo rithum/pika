@@ -1569,7 +1569,7 @@ export function validateChatAppDataRequest(chatAppData: ChatAppDataRequest): str
     return errors;
 }
 
-export async function addChatSessionFeedback(feedback: ChatSessionFeedbackForCreate): Promise<ChatSessionFeedback> {
+export async function addChatSessionFeedback(feedback: ChatSessionFeedbackForCreate, options: { replaceExisting?: boolean } = {}): Promise<ChatSessionFeedback> {
     let now = new Date().toISOString();
 
     const feedbackToReturn: ChatSessionFeedback = {
@@ -1578,7 +1578,7 @@ export async function addChatSessionFeedback(feedback: ChatSessionFeedbackForCre
         updatedOn: now
     };
 
-    await addFeedback(feedbackToReturn);
+    await addFeedback(feedbackToReturn, options);
     await markSessionForInsightsOnThumbsDown(feedbackToReturn, 'admin');
     return feedbackToReturn;
 }

@@ -367,3 +367,102 @@ describe('concurrent flushes', () => {
         expect(mockSetSessionsInsightsAnalysisInBatch.mock.calls[1][0]).toEqual([expect.objectContaining({ sessionId: 's1' })]);
     });
 });
+
+describe('AI feedback writes', () => {
+    let addFeedback: jest.Mock<(f: unknown) => Promise<void>>;
+
+    function duplicateError() {
+        const err = new Error('The conditional request failed');
+        err.name = 'ConditionalCheckFailedException';
+        return err;
+    }
+
+    async function runWithFeedback(sessionIds: string[]) {
+        await mockSweepPage(sessionIds.map((sessionId) => makeSession({ sessionId })));
+        mockAnalyzeSession.mockImplementation(async (session, feedbackBatch) => {
+            const id = (session as { sessionId: string }).sessionId;
+            (feedbackBatch as unknown[]).push({ feedbackId: `fb-${id}`, sessionId: id });
+            return { update: makeUpdate(id) };
+        });
+        return processInsightsWithPipeline(new Date(), makeConfig({ dbBatchSize: 10 }), makeContext());
+    }
+
+    beforeEach(async () => {
+        const { addChatSessionFeedback } = await import('../../src/lib/chat-admin-apis');
+        addFeedback = addChatSessionFeedback as unknown as jest.Mock<(f: unknown) => Promise<void>>;
+        addFeedback.mockReset().mockResolvedValue(undefined);
+    });
+
+    it('treats an already-existing feedback record as success and still persists the sessions', async () => {
+        addFeedback.mockRejectedValue(duplicateError());
+
+        const result = await runWithFeedback(['s1']);
+
+        expect(addFeedback).toHaveBeenCalledTimes(1);
+        expect(mockSetSessionsInsightsAnalysisInBatch).toHaveBeenCalledTimes(1);
+        expect(result.totalProcessed).toBe(1);
+    });
+
+    it('still surfaces other feedback write errors', async () => {
+        addFeedback.mockRejectedValue(new Error('throttled'));
+
+        const result = await runWithFeedback(['s1']);
+
+        expect(addFeedback).toHaveBeenCalledTimes(1);
+        expect(result.totalFailed).toBe(1);
+        expect(result.errors.join('\n')).toContain('throttled');
+    });
+
+    it('writes the non-duplicate records in a batch that contains a duplicate', async () => {
+        addFeedback.mockImplementation(async (f) => {
+            if ((f as { sessionId: string }).sessionId === 's2') throw duplicateError();
+        });
+
+        await runWithFeedback(['s1', 's2', 's3']);
+
+        const written = addFeedback.mock.calls.map(([f]) => (f as { sessionId: string }).sessionId).sort();
+        expect(written).toEqual(['s1', 's2', 's3']);
+        expect(mockSetSessionsInsightsAnalysisInBatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('sweep writes keep the no-overwrite condition', async () => {
+        await runWithFeedback(['s1']);
+
+        expect(addFeedback).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1' }), { replaceExisting: false });
+    });
+
+    it('logs one summary line per batch for skipped duplicates', async () => {
+        addFeedback.mockRejectedValue(duplicateError());
+
+        await runWithFeedback(['s1', 's2', 's3']);
+
+        const summaries = (console.log as jest.Mock).mock.calls.filter(([msg]) => String(msg).includes('AI feedback records that already exist'));
+        expect(summaries).toEqual([['Skipped 3 of 3 AI feedback records that already exist']]);
+    });
+
+    describe('explicit single-session re-check', () => {
+        function analyzeWithFeedback() {
+            mockGetChatSessionByUserIdAndSessionId.mockResolvedValueOnce(makeSession());
+            mockAnalyzeSession.mockImplementationOnce(async (_session, feedbackBatch) => {
+                (feedbackBatch as unknown[]).push({ feedbackId: 'fb-session-1', sessionId: 'session-1' });
+                return { update: makeUpdate('session-1') };
+            });
+        }
+
+        it('overwrites existing AI feedback', async () => {
+            analyzeWithFeedback();
+
+            await handler({ sessionId: 'session-1', userId: 'user-1' }, makeContext());
+
+            expect(addFeedback).toHaveBeenCalledWith(expect.objectContaining({ feedbackId: 'fb-session-1' }), { replaceExisting: true });
+            expect(mockSetSessionsInsightsAnalysisInBatch).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not treat a conditional-check error as a duplicate', async () => {
+            analyzeWithFeedback();
+            addFeedback.mockRejectedValue(duplicateError());
+
+            await expect(handler({ sessionId: 'session-1', userId: 'user-1' }, makeContext())).rejects.toThrow();
+        });
+    });
+});

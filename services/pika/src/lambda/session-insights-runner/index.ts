@@ -26,6 +26,7 @@ interface PipelineConfig {
     maxRetries: number; // Per operation: 3
     chatAppAllowlist: Set<string> | undefined; // undefined = every chat app
     insightsStartFloor?: string; // ISO date: only sweep sessions active on/after this
+    replaceExistingFeedback?: boolean; // true = an explicit re-check overwrites earlier AI feedback
 }
 
 interface ProcessingResults {
@@ -33,6 +34,8 @@ interface ProcessingResults {
     totalFailed: number;
     errors: string[];
 }
+
+const DUPLICATE_FEEDBACK_ERROR_NAME = 'ConditionalCheckFailedException';
 
 export async function handler(_event: { sessionId?: string; userId?: string } | undefined, context: Context) {
     console.log('Session insights runner started at:', new Date().toISOString());
@@ -156,7 +159,8 @@ async function runSingleSession(userId: string, sessionId: string): Promise<{ fo
             feedbackConcurrency: 1,
             timeoutBufferMs: 0,
             maxRetries: 3,
-            chatAppAllowlist: undefined
+            chatAppAllowlist: undefined,
+            replaceExistingFeedback: true
         };
         await flushPendingBatches(sessionUpdates, feedbackBatch, singleConfig, pendingNotifications);
     }
@@ -475,15 +479,33 @@ async function flushPendingBatches(
     return updates.length;
 }
 
+async function writeAIFeedback(feedback: ChatSessionFeedback, replaceExisting: boolean): Promise<'written' | 'duplicate'> {
+    try {
+        await addChatSessionFeedback(feedback, { replaceExisting });
+        return 'written';
+    } catch (error) {
+        if (!replaceExisting && error instanceof Error && error.name === DUPLICATE_FEEDBACK_ERROR_NAME) {
+            return 'duplicate';
+        }
+        throw error;
+    }
+}
+
 /**
  * Process feedback records with controlled concurrency to avoid DDB throttling
  */
 async function processFeedbackBatch(feedbackRecords: ChatSessionFeedback[], config: PipelineConfig): Promise<void> {
     if (feedbackRecords.length === 0) return;
 
+    const replaceExisting = config.replaceExistingFeedback === true;
     // Use controlled concurrency similar to existing session batch processing
-    await pMap(feedbackRecords, (feedback) => addChatSessionFeedback(feedback), {
+    const outcomes = await pMap(feedbackRecords, (feedback) => writeAIFeedback(feedback, replaceExisting), {
         concurrency: config.feedbackConcurrency,
         stopOnError: false // Continue processing other feedback even if one fails
     });
+
+    const duplicates = outcomes.filter((outcome) => outcome === 'duplicate').length;
+    if (duplicates > 0) {
+        console.log(`Skipped ${duplicates} of ${feedbackRecords.length} AI feedback records that already exist`);
+    }
 }
