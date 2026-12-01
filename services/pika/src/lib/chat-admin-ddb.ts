@@ -1294,11 +1294,11 @@ export async function updateFeedback(feedbackId: string, feedback: ChatSessionFe
 /**
  * Add a new feedback record to the database. Expect that it has everything on it we need and can just write it to the database.
  */
-export async function addFeedback(feedback: ChatSessionFeedback): Promise<void> {
+export async function addFeedback(feedback: ChatSessionFeedback, options: { replaceExisting?: boolean } = {}): Promise<void> {
     await ddbDocClient.put({
         TableName: getChatSessionFeedbackTable(),
         Item: convertToSnakeCase<ChatSessionFeedback>(feedback),
-        ConditionExpression: 'attribute_not_exists(feedback_id)' // Prevent overwriting existing feedback
+        ...(options.replaceExisting ? {} : { ConditionExpression: 'attribute_not_exists(feedback_id)' }) // Prevent overwriting existing feedback
     });
 }
 

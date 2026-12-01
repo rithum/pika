@@ -424,4 +424,45 @@ describe('AI feedback writes', () => {
         expect(written).toEqual(['s1', 's2', 's3']);
         expect(mockSetSessionsInsightsAnalysisInBatch).toHaveBeenCalledTimes(1);
     });
+
+    it('sweep writes keep the no-overwrite condition', async () => {
+        await runWithFeedback(['s1']);
+
+        expect(addFeedback).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1' }), { replaceExisting: false });
+    });
+
+    it('logs one summary line per batch for skipped duplicates', async () => {
+        addFeedback.mockRejectedValue(duplicateError());
+
+        await runWithFeedback(['s1', 's2', 's3']);
+
+        const summaries = (console.log as jest.Mock).mock.calls.filter(([msg]) => String(msg).includes('AI feedback records that already exist'));
+        expect(summaries).toEqual([['Skipped 3 of 3 AI feedback records that already exist']]);
+    });
+
+    describe('explicit single-session re-check', () => {
+        function analyzeWithFeedback() {
+            mockGetChatSessionByUserIdAndSessionId.mockResolvedValueOnce(makeSession());
+            mockAnalyzeSession.mockImplementationOnce(async (_session, feedbackBatch) => {
+                (feedbackBatch as unknown[]).push({ feedbackId: 'fb-session-1', sessionId: 'session-1' });
+                return { update: makeUpdate('session-1') };
+            });
+        }
+
+        it('overwrites existing AI feedback', async () => {
+            analyzeWithFeedback();
+
+            await handler({ sessionId: 'session-1', userId: 'user-1' }, makeContext());
+
+            expect(addFeedback).toHaveBeenCalledWith(expect.objectContaining({ feedbackId: 'fb-session-1' }), { replaceExisting: true });
+            expect(mockSetSessionsInsightsAnalysisInBatch).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not treat a conditional-check error as a duplicate', async () => {
+            analyzeWithFeedback();
+            addFeedback.mockRejectedValue(duplicateError());
+
+            await expect(handler({ sessionId: 'session-1', userId: 'user-1' }, makeContext())).rejects.toThrow();
+        });
+    });
 });
